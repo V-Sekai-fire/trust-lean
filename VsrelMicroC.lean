@@ -1,6 +1,10 @@
 /-
   vsrel_microc: MicroC to vsrel and back.
 
+    vsrel_microc convert <in.c|in.vsrel> microc|c|vsrel <out>
+                                                the functions of a generated .c, or the one of a .vsrel, as MicroC
+                                                text (<out>), a C file (<out>.h and <out>.c) or vsrel (<out>.vsrel,
+                                                or <out>/<name>.vsrel for several)
     vsrel_microc to-vsrel <in.c> <out-dir>      each function of a generated .c as <out-dir>/<name>.vsrel
     vsrel_microc to-c <in.vsrel> <out-base>     the function as <out-base>.h and <out-base>.c (vsrel_to_json first)
     vsrel_microc roundtrip <in.c>               every function: MicroC to vsrel to the graph to MicroC, same C text
@@ -56,8 +60,39 @@ def runVsrel (lib query path : String) : IO (List String) := do
   if r.stdout.contains '!' then throw (IO.userError s!"vkr_native: {r.stdout}")
   pure ((r.stdout.splitOn "\n").filter (·.startsWith "("))
 
+/-- The MicroC functions of an input: a .vsrel (its one `on start:` block) or a generated .c (every function). -/
+def loadFuncs (path : String) : IO (List MicroCFunc) := do
+  let src ← IO.FS.readFile path
+  if path.endsWith ".vsrel" then
+    pure [← ok (toMicroC (← ok (headerOf src)) (← toJson path))]
+  else
+    (functionsOf src).mapM fun fs => do
+      let some f := parseMicroCFunc fs | throw (IO.userError s!"not MicroC:\n{fs}")
+      pure f
+
 def main (args : List String) : IO UInt32 := do
   match args with
+  | ["convert", input, fmt, out] =>
+    let fs ← loadFuncs input
+    match fmt with
+    | "microc" =>
+      IO.FS.writeFile out ("\n\n".intercalate (fs.map microCFuncToString) ++ "\n")
+      IO.println s!"wrote {out}"
+    | "c" =>
+      let name := (out.splitOn "/").getLast!
+      let (h, c) := emitFile name "V-Sekai-fire/trust-lean vsrel-microc" fs
+      IO.FS.writeFile (out ++ ".h") h
+      IO.FS.writeFile (out ++ ".c") c
+      IO.println s!"wrote {out}.h and {out}.c"
+    | "vsrel" =>
+      if let [f] := fs then
+        IO.FS.writeFile (out ++ ".vsrel") (← ok (toVsrel f)); IO.println s!"wrote {out}.vsrel"
+      else
+        IO.FS.createDirAll out
+        for f in fs do
+          IO.FS.writeFile s!"{out}/{f.name}.vsrel" (← ok (toVsrel f)); IO.println s!"wrote {out}/{f.name}.vsrel"
+    | _ => throw (IO.userError "the format is microc, c or vsrel")
+    pure 0
   | ["to-vsrel", inC, dir] =>
     IO.FS.createDirAll dir
     for fs in functionsOf (← IO.FS.readFile inC) do
