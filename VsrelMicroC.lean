@@ -4,11 +4,14 @@
     vsrel_microc to-vsrel <in.c> <out-dir>      each function of a generated .c as <out-dir>/<name>.vsrel
     vsrel_microc to-c <in.vsrel> <out-base>     the function as <out-base>.h and <out-base>.c (vsrel_to_json first)
     vsrel_microc roundtrip <in.c>               every function: MicroC to vsrel to the graph to MicroC, same C text
+    vsrel_microc crosscheck <in.c> <microc.vsrel>  every function: the vsrel relation, run forwards from the MicroC
+                                                term and backwards from the vsrel term, answers Lean's terms
 
-  `vsrel_to_json` is read from $VSREL_TO_JSON (default: on PATH).
+  `vsrel_to_json` is read from $VSREL_TO_JSON (default: on PATH); crosscheck runs $VSREL_BIN/{vsrel_to_json,vkrc,vkr_native}.
 -/
 import TrustLean.Vsrel.Print
 import TrustLean.Vsrel.Read
+import TrustLean.Vsrel.Term
 
 open TrustLean TrustLean.Vsrel Lean
 
@@ -41,6 +44,17 @@ def headerOf (src : String) : Except String String :=
 def ok {α} (e : Except String α) : IO α := match e with
   | .ok a => pure a
   | .error s => throw (IO.userError s)
+
+/-- Runs a vsrel program (the relation file, then `query`) through $VSREL_BIN's tools; its answers, one a line. -/
+def runVsrel (lib query path : String) : IO (List String) := do
+  let bin := (← IO.getEnv "VSREL_BIN").getD "."
+  IO.FS.writeFile path (lib ++ "\n" ++ query)
+  for (tool, args) in [("vsrel_to_json", #[path, path ++ ".json"]), ("vkrc", #[path ++ ".json", path ++ ".vkr"])] do
+    let r ← IO.Process.output { cmd := bin ++ "/" ++ tool, args }
+    if r.exitCode != 0 then throw (IO.userError s!"{tool}: {r.stderr}{r.stdout}")
+  let r ← IO.Process.output { cmd := bin ++ "/vkr_native", args := #[path ++ ".vkr"] }
+  if r.stdout.contains '!' then throw (IO.userError s!"vkr_native: {r.stdout}")
+  pure ((r.stdout.splitOn "\n").filter (·.startsWith "("))
 
 def main (args : List String) : IO UInt32 := do
   match args with
@@ -79,4 +93,20 @@ def main (args : List String) : IO UInt32 := do
             IO.println s!"{f.name}: DIFFERENT C\n--- MicroC\n{microCFuncToString f}\n--- back\n{microCFuncToString f'}"
             bad := bad + 1
     pure (if bad == 0 then 0 else 1)
-  | _ => IO.eprintln "usage: vsrel_microc to-vsrel <in.c> <dir> | to-c <in.vsrel> <base> | roundtrip <in.c>"; pure 2
+  | ["crosscheck", inC, lib] =>
+    let rel ← IO.FS.readFile lib
+    let mut bad := 0
+    IO.FS.createDirAll "/tmp/vsrel_microc_cc"
+    for fs in functionsOf (← IO.FS.readFile inC) do
+      let some f := parseMicroCFunc fs | throw (IO.userError s!"not MicroC:\n{fs}")
+      match fterm f with
+      | .error e => IO.println s!"{f.name}: no term: {e}"; bad := bad + 1
+      | .ok (m, v) =>
+        let fwd ← runVsrel rel s!"run (q):\n  func({m.src}, q)\n" s!"/tmp/vsrel_microc_cc/{f.name}.fwd.vsrel"
+        let back ← runVsrel rel s!"run (q):\n  func(q, {v.src})\n" s!"/tmp/vsrel_microc_cc/{f.name}.back.vsrel"
+        let okF := fwd == [v.ans]
+        let okB := back == [m.ans]
+        IO.println s!"{f.name}: forwards {if okF then "agrees" else s!"DIFFERS ({fwd.length} answers)"}, backwards {if okB then "agrees" else s!"DIFFERS ({back.length} answers)"}"
+        if !(okF && okB) then bad := bad + 1
+    pure (if bad == 0 then 0 else 1)
+  | _ => IO.eprintln "usage: vsrel_microc to-vsrel <in.c> <dir> | to-c <in.vsrel> <base> | roundtrip <in.c> | crosscheck <in.c> <microc.vsrel>"; pure 2
