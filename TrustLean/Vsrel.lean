@@ -5,3 +5,4 @@
 import TrustLean.Vsrel.Print
 import TrustLean.Vsrel.Read
 import TrustLean.Vsrel.Term
+import TrustLean.Vsrel.Facts

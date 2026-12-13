@@ -5,6 +5,10 @@
                                                 the functions of a generated .c, or the one of a .vsrel, as MicroC
                                                 text (<out>), a C file (<out>.h and <out>.c) or vsrel (<out>.vsrel,
                                                 or <out>/<name>.vsrel for several)
+    vsrel_microc via-vsrel <relations-dir> <in.c|in.vsrel> microc|c|vsrel <out>
+                                                the same conversions done by the vsrel relations of
+                                                hidama-logic-language's relations/tools/microc; this tool only lays out
+                                                the input (graph facts, or the MicroC term) and joins the tokens
     vsrel_microc to-vsrel <in.c> <out-dir>      each function of a generated .c as <out-dir>/<name>.vsrel
     vsrel_microc to-c <in.vsrel> <out-base>     the function as <out-base>.h and <out-base>.c (vsrel_to_json first)
     vsrel_microc roundtrip <in.c>               every function: MicroC to vsrel to the graph to MicroC, same C text
@@ -16,6 +20,7 @@
 import TrustLean.Vsrel.Print
 import TrustLean.Vsrel.Read
 import TrustLean.Vsrel.Term
+import TrustLean.Vsrel.Facts
 
 open TrustLean TrustLean.Vsrel Lean
 
@@ -70,6 +75,46 @@ def loadFuncs (path : String) : IO (List MicroCFunc) := do
       let some f := parseMicroCFunc fs | throw (IO.userError s!"not MicroC:\n{fs}")
       pure f
 
+/-- An answer vsrel printed, read back as a tree: `(a (b 1) c)`. -/
+partial def readAns (cs : List Char) : Option (S × List Char) :=
+  match cs.dropWhile (· == ' ') with
+  | '(' :: rest =>
+    let rec items (cs : List Char) (acc : List S) : Option (List S × List Char) :=
+      match cs.dropWhile (· == ' ') with
+      | ')' :: r => some (acc.reverse, r)
+      | cs => (readAns cs).bind fun (x, r) => items r (x :: acc)
+    (items rest []).map fun (xs, r) => (S.list xs, r)
+  | cs =>
+    let tok := cs.takeWhile (fun c => c != ' ' && c != '(' && c != ')')
+    if tok.isEmpty then none
+    else
+      let t := String.ofList tok
+      some ((match t.toNat? with | some n => S.num n | none => S.sym t), cs.drop tok.length)
+
+/-- The characters of the punctuation tokens the vsrel printers write. -/
+def punct : String → Option String
+  | "sp" => " " | "nl" => "\n" | "lp" => "(" | "rp" => ")" | "lb" => "{" | "rb" => "}" | "lk" => "[" | "rk" => "]"
+  | "semi" => ";" | "comma" => "," | "assign" => "=" | "star" => "*" | "plus" => "+" | "minus" => "-"
+  | "eqeq" => "==" | "lt" => "<" | "andand" => "&&" | "oror" => "||" | "amp" => "&" | "bar" => "|"
+  | "caret" => "^" | "shl" => "<<" | "bang" => "!" | "u" => "u" | "colon" => ":" | "pipe" => "|"
+  | "quote" => "\"" | "slash" => "/" | "walrus" => ":=" | "ind" => "  " | "cmt" => "// " | "lbr" => "[" | "rbr" => "]"
+  | _ => none
+
+/-- A token list as text: a number in decimal, `(id x)` as x, a punctuation symbol as its characters. -/
+def joinTokens (t : S) : Except String String := do
+  let S.list ts := t | throw "the answer is not a token list"
+  let mut out := ""
+  for x in ts do
+    match x with
+    | .num n => out := out ++ toString n
+    | .list [.sym "id", .sym i] => out := out ++ i
+    | .list [.sym "id", .num n] => out := out ++ toString n
+    | .sym p => match punct p with
+      | some c => out := out ++ c
+      | none => throw s!"unknown token {p}"
+    | _ => throw "an unknown token shape"
+  pure out
+
 def main (args : List String) : IO UInt32 := do
   match args with
   | ["convert", input, fmt, out] =>
@@ -91,6 +136,62 @@ def main (args : List String) : IO UInt32 := do
         IO.FS.createDirAll out
         for f in fs do
           IO.FS.writeFile s!"{out}/{f.name}.vsrel" (← ok (toVsrel f)); IO.println s!"wrote {out}/{f.name}.vsrel"
+    | _ => throw (IO.userError "the format is microc, c or vsrel")
+    pure 0
+  | ["terms", input] =>
+    for f in ← loadFuncs input do
+      let (m, v) ← ok (fterm f)
+      IO.println s!"{f.name}\n{m.src}\n{v.src}"
+    pure 0
+  | ["join", ansFile] =>
+    let a := (← IO.FS.readFile ansFile).splitOn "\n" |>.find? (·.startsWith "(")
+    let some a := a | throw (IO.userError "no answer")
+    let some (t, _) := readAns a.toList | throw (IO.userError "cannot read the answer")
+    IO.print (← ok (joinTokens t))
+    pure 0
+  | ["via-vsrel", rdir, input, fmt, out] =>
+    let lib ← ["microc", "print_c", "print_vsrel", "graph"].foldlM
+      (fun acc f => do pure (acc ++ (← IO.FS.readFile s!"{rdir}/{f}.vsrel") ++ "\n")) ""
+    -- the inputs as vsrel: a .vsrel as its graph's facts and g_read; a .c as its functions' MicroC terms
+    let ins : List (String × String × String) ← if input.endsWith ".vsrel" then do
+        let src ← IO.FS.readFile input
+        let facts ← ok (factsOf (← ok (headerOf src)) (← toJson input))
+        let name := ((input.splitOn "/").getLast!.splitOn ".").head!
+        pure [(name, facts, "fresh (b, m):\n    g_read(b)\n    func(m, b)")]
+      else do
+        let fs ← loadFuncs input
+        fs.mapM fun f => do
+          let (m, _) ← ok (fterm f)
+          -- no graph: graph.vsrel's facts are relations with no answers
+          let stub := "relation node(n, op, cfg, vals, out, tr, fa, body, done):\n  n == -2\n  n == -3\n\nrelation program(h, v, s):\n  s == -2\n  s == -3\n"
+          pure (f.name, stub, s!"fresh (b, m):\n    m == {m.src}\n    func(m, b)")
+    let goal := match fmt with
+      | "vsrel" => "v_source(b, q)"
+      | _ => "c_func(m, q)"
+    let mut texts := []
+    for (name, facts, pre) in ins do
+      let ans ← runVsrel (lib ++ facts) s!"run (q):\n  {pre}\n    {goal}\n" s!"/tmp/vsrel_microc_via_{name}.vsrel"
+      let [a] := ans | throw (IO.userError s!"{name}: {ans.length} answers")
+      let some (t, _) := readAns a.toList | throw (IO.userError "cannot read the answer")
+      texts := texts ++ [(name, ← ok (joinTokens t))]
+    match fmt with
+    | "microc" => IO.FS.writeFile out ("\n\n".intercalate (texts.map (·.2)) ++ "\n"); IO.println s!"wrote {out}"
+    | "c" =>
+      -- emitFile's layout around the functions vsrel printed; the declarations are their signatures
+      let base := (out.splitOn "/").getLast!
+      let stamp := "/* Generated by trust-lean V-Sekai-fire/trust-lean vsrel-microc. Do not edit. */\n"
+      let guard := base.map Char.toUpper ++ "_H"
+      let sigs := texts.map fun (_, t) => ((t.splitOn " {").head!) ++ ";\n"
+      IO.FS.writeFile (out ++ ".h") (stamp ++ "#ifndef " ++ guard ++ "\n#define " ++ guard ++
+        "\n\n#include <stdbool.h>\n#include <stdint.h>\n\n" ++ String.join sigs ++ "\n#endif\n")
+      IO.FS.writeFile (out ++ ".c") (stamp ++ "#include \"" ++ base ++ ".h\"\n\n#include <limits.h>\n\n" ++
+        uint32Asserts ++ "\n" ++ String.join (texts.map fun (_, t) => "\n" ++ t ++ "\n"))
+      IO.println s!"wrote {out}.h and {out}.c"
+    | "vsrel" =>
+      if let [(_, t)] := texts then IO.FS.writeFile (out ++ ".vsrel") t; IO.println s!"wrote {out}.vsrel"
+      else
+        IO.FS.createDirAll out
+        for (n, t) in texts do IO.FS.writeFile s!"{out}/{n}.vsrel" t; IO.println s!"wrote {out}/{n}.vsrel"
     | _ => throw (IO.userError "the format is microc, c or vsrel")
     pure 0
   | ["to-vsrel", inC, dir] =>
