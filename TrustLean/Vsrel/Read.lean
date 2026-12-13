@@ -58,10 +58,19 @@ def isBool : MicroCExpr → Bool
   | .unaryOp .lnot _ => true
   | _ => false
 
+/-- The node a socket reads, or its literal. -/
+def sockNode (g : Graph) (n : Nat) (k : String) : Option Nat :=
+  (g.value n k).toOption.bind fun j => (j.getObjValAs? Nat "node").toOption
+def sockLit (g : Graph) (n : Nat) (k : String) : Option Nat :=
+  (g.value n k).toOption.bind fun j => (j.getObjVal? "value").toOption.bind fun v =>
+    (v.getArr?).toOption.bind fun xs => xs[0]?.bind fun x => (x.getNat?).toOption
+def opIs (g : Graph) (n : Nat) (o : String) : Bool := (g.op n).toOption == some o
+
+mutual
 /-- A value socket: a literal, or the expression of the node it reads. -/
 partial def src (g : Graph) (j : Json) : Except String MicroCExpr := do
   match (j.getObjValAs? Nat "node").toOption with
-  | some n => expr g n
+  | some n => rexpr g n
   | none =>
     let v ← (← (← j.getObjVal? "value").getArr?)[0]?.elim (throw "empty literal") pure
     let t := (j.getObjValAs? Nat "type").toOption.bind (g.types[·]?)
@@ -70,8 +79,8 @@ partial def src (g : Graph) (j : Json) : Except String MicroCExpr := do
     | _, v =>
       let n ← v.getNat?
       if n < 4294967296 then pure (.litU32 (UInt32.ofNat n)) else throw s!"{n} is not a uint32_t"
-where
-  expr (g : Graph) (n : Nat) : Except String MicroCExpr := do
+
+partial def rexpr (g : Graph) (n : Nat) : Except String MicroCExpr := do
     let a := fun k => do src g (← g.value n k)
     match ← g.op n with
     | "variable/get" => pure (.varRef (← g.varName (← g.cfgNat n "variable")))
@@ -88,12 +97,38 @@ where
     | "math/not" => pure (.unaryOp .lnot (← a "a"))
     | "math/neg" => pure (.unaryOp .neg (← a "a"))
     | "math/and" => do
-      let x ← a "a"; let y ← a "b"
-      pure (.binOp (if isBool x && isBool y then .land else .band) x y)
+      match ← shr g n with
+      | some e => pure e
+      | none =>
+        let x ← a "a"; let y ← a "b"
+        pure (.binOp (if isBool x && isBool y then .land else .band) x y)
     | "math/or" => do
       let x ← a "a"; let y ← a "b"
       pure (.binOp (if isBool x && isBool y then .lor else .bor) x y)
     | o => throw s!"node {n}: {o} has no MicroC form here"
+
+/-- `x >> s` as the printer writes it (KHR has no logical shift right): `and(asr(x, s), xor(lsl(asr(2147483648, s),
+    1), 4294967295))`, or, from the optimizing mode, `and(asr(x, k), 2^(32-k) - 1)` for a literal k from 1 to 31. -/
+partial def shr (g : Graph) (n : Nat) : Except String (Option MicroCExpr) := do
+  let some an := sockNode g n "a" | return none
+  if !opIs g an "math/asr" then return none
+  let x ← src g (← g.value an "a")
+  let s ← src g (← g.value an "b")
+  match sockNode g n "b", sockLit g n "b" with
+  | some xn, _ =>
+    if !opIs g xn "math/xor" || sockLit g xn "b" != some 4294967295 then return none
+    let some ln := sockNode g xn "a" | return none
+    if !opIs g ln "math/lsl" || sockLit g ln "b" != some 1 then return none
+    let some sn := sockNode g ln "a" | return none
+    if !opIs g sn "math/asr" || sockLit g sn "a" != some 2147483648 then return none
+    let s2 ← src g (← g.value sn "b")
+    pure (if s2 == s then some (.binOp .bshr x s) else none)
+  | none, some m =>
+    match s with
+    | .litU32 k => pure (if 1 ≤ k.toNat && k.toNat ≤ 31 && m == 2 ^ (32 - k.toNat) - 1 then some (.binOp .bshr x s) else none)
+    | _ => pure none
+  | none, none => pure none
+end
 
 /-- `"/buf/{i}"` as `(buf, some i)`, `"/return"` as `("return", none)`. -/
 def path (p : String) : Except String (String × Option String) :=

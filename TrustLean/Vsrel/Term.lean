@@ -35,7 +35,7 @@ def y (s : String) : S := .sym s
 def mbin : MicroCBinOp → Except String String
   | .add => pure "add" | .sub => pure "sub" | .mul => pure "mul" | .eqOp => pure "eq" | .ltOp => pure "lt"
   | .land => pure "land" | .lor => pure "lor" | .band => pure "band" | .bor => pure "bor" | .bxor => pure "bxor"
-  | .bshl => pure "shl" | .bshr => throw "`>>` has no vsrel operation"
+  | .bshl => pure "shl" | .bshr => pure "shr"
 
 def vbin : MicroCBinOp → Except String String
   | .add => pure "add" | .sub => pure "sub" | .mul => pure "mul" | .eqOp => pure "eq" | .ltOp => pure "lt"
@@ -49,6 +49,13 @@ def eterm : MicroCExpr → Except String (S × S)
   | .litU32 n => pure (l [y "lit", .num n.toNat], l [y "lit", .num n.toNat])
   | .litBool b => pure (l [y "bool", boolS b], l [y "bool", boolS b])
   | .varRef x => pure (l [y "var", y x], l [y "var", y x])
+  | .binOp .bshr a b => do
+    let (ma, va) ← eterm a
+    let (mb, vb) ← eterm b
+    let call := fun (n : String) (xs : List S) => l [y "call", y n, l xs]
+    let lit := fun (n : Nat) => l [y "lit", .num n]
+    pure (l [y "bin", y "shr", ma, mb], call "and" [call "asr" [va, vb],
+      call "xor" [call "lsl" [call "asr" [lit 2147483648, vb], lit 1], lit 4294967295]])
   | .binOp op a b => do
     let (ma, va) ← eterm a
     let (mb, vb) ← eterm b
