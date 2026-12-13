@@ -14,3 +14,6 @@ lean_lib «TrustLean» where
 lean_lib «Tests» where
   roots := #[`Tests]
   globs := #[.submodules `Tests]
+
+lean_exe vsrel_microc where
+  root := `VsrelMicroC

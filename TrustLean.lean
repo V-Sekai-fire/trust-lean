@@ -12,3 +12,4 @@ import TrustLean.MicroC
 import TrustLean.MicroRust
 import TrustLean.Plonky3
 import TrustLean.Vec
+import TrustLean.Vsrel
