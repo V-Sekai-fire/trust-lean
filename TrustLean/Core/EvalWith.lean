@@ -241,7 +241,7 @@ private theorem evalStmt_eq_with_step (fuel : Nat)
 
 theorem evalStmt_eq_with (fuel : Nat) (env : LowLevelEnv) (s : Stmt) :
     evalStmt fuel env s = evalStmtWith .int fuel env s :=
-  Nat.strong_induction_on (p := fun fuel => ∀ (s : Stmt) (env : LowLevelEnv),
+  Nat.strong_induction_on (motive := fun fuel => ∀ (s : Stmt) (env : LowLevelEnv),
       evalStmt fuel env s = evalStmtWith .int fuel env s) fuel
     (fun fuel ihf => evalStmt_eq_with_step fuel ihf) s env
 

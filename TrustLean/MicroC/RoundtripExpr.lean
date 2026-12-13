@@ -16,6 +16,7 @@
 
 import TrustLean.MicroC.Roundtrip
 
+
 set_option autoImplicit false
 
 namespace TrustLean
@@ -653,7 +654,7 @@ theorem print_not_keyword (e : MicroCExpr) (he : WFExpr e) (c0 : Char) (hc0 : c0
       rw [h.1, isAlpha_not_isDigit c0 hc0] at hd; exact absurd hd (by decide)
   | litBool b =>
     cases b
-    · exact idrun_ne ['f', 'a', 'l', 's', 'e'] ' ' t _ r (by decide) hsp hnp
+    · exact idrun_ne ['f', 'a', 'l', 's', 'e'] ' ' t _ r (by decide +kernel) hsp hnp
     · exact idrun_ne ['t', 'r', 'u', 'e'] ' ' t _ r (by decide) hsp hnp
   | varRef name _ _ hcont _ =>
     have := idrun_ne name.toList ' ' t _ r hcont hsp hnp
