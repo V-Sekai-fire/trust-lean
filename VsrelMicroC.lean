@@ -1,11 +1,11 @@
 /-
   vsrel_microc: MicroC to vsrel and back.
 
-    vsrel_microc convert <in.c|in.vsrel> microc|c|vsrel <out>
+    vsrel_microc convert [--optimize] <in.c|in.vsrel> microc|c|vsrel <out>
                                                 the functions of a generated .c, or the one of a .vsrel, as MicroC
                                                 text (<out>), a C file (<out>.h and <out>.c) or vsrel (<out>.vsrel,
                                                 or <out>/<name>.vsrel for several)
-    vsrel_microc via-vsrel <relations-dir> <in.c|in.vsrel> microc|c|vsrel <out>
+    vsrel_microc via-vsrel [--optimize] <relations-dir> <in.c|in.vsrel> microc|c|vsrel <out>
                                                 the same conversions done by the vsrel relations of
                                                 hidama-logic-language's relations/tools/microc; this tool only lays out
                                                 the input (graph facts, or the MicroC term) and joins the tokens
@@ -21,6 +21,7 @@ import TrustLean.Vsrel.Print
 import TrustLean.Vsrel.Read
 import TrustLean.Vsrel.Term
 import TrustLean.Vsrel.Facts
+import TrustLean.Vsrel.Optimize
 
 open TrustLean TrustLean.Vsrel Lean
 
@@ -96,7 +97,7 @@ def punct : String → Option String
   | "sp" => " " | "nl" => "\n" | "lp" => "(" | "rp" => ")" | "lb" => "{" | "rb" => "}" | "lk" => "[" | "rk" => "]"
   | "semi" => ";" | "comma" => "," | "assign" => "=" | "star" => "*" | "plus" => "+" | "minus" => "-"
   | "eqeq" => "==" | "lt" => "<" | "andand" => "&&" | "oror" => "||" | "amp" => "&" | "bar" => "|"
-  | "caret" => "^" | "shl" => "<<" | "bang" => "!" | "u" => "u" | "colon" => ":" | "pipe" => "|"
+  | "caret" => "^" | "shl" => "<<" | "shr" => ">>" | "bang" => "!" | "u" => "u" | "colon" => ":" | "pipe" => "|"
   | "quote" => "\"" | "slash" => "/" | "walrus" => ":=" | "ind" => "  " | "cmt" => "// " | "lbr" => "[" | "rbr" => "]"
   | _ => none
 
@@ -115,10 +116,10 @@ def joinTokens (t : S) : Except String String := do
     | _ => throw "an unknown token shape"
   pure out
 
-def main (args : List String) : IO UInt32 := do
-  match args with
-  | ["convert", input, fmt, out] =>
-    let fs ← loadFuncs input
+/-- `convert`, faithful or optimizing (the pass of Vsrel/Optimize.lean, and `>>` by a literal written with its mask as
+    one literal). -/
+def convert (optimizing : Bool) (input fmt out : String) : IO UInt32 := do
+    let fs := (← loadFuncs input).map fun f => if optimizing then optimize f else f
     match fmt with
     | "microc" =>
       IO.FS.writeFile out ("\n\n".intercalate (fs.map microCFuncToString) ++ "\n")
@@ -131,53 +132,45 @@ def main (args : List String) : IO UInt32 := do
       IO.println s!"wrote {out}.h and {out}.c"
     | "vsrel" =>
       if let [f] := fs then
-        IO.FS.writeFile (out ++ ".vsrel") (← ok (toVsrel f)); IO.println s!"wrote {out}.vsrel"
+        IO.FS.writeFile (out ++ ".vsrel") (← ok (toVsrel f optimizing)); IO.println s!"wrote {out}.vsrel"
       else
         IO.FS.createDirAll out
         for f in fs do
-          IO.FS.writeFile s!"{out}/{f.name}.vsrel" (← ok (toVsrel f)); IO.println s!"wrote {out}/{f.name}.vsrel"
+          IO.FS.writeFile s!"{out}/{f.name}.vsrel" (← ok (toVsrel f optimizing)); IO.println s!"wrote {out}/{f.name}.vsrel"
     | _ => throw (IO.userError "the format is microc, c or vsrel")
     pure 0
-  | ["terms", input] =>
-    for f in ← loadFuncs input do
-      let (m, v) ← ok (fterm f)
-      IO.println s!"{f.name}\n{m.src}\n{v.src}"
-    pure 0
-  | ["join", ansFile] =>
-    let a := (← IO.FS.readFile ansFile).splitOn "\n" |>.find? (·.startsWith "(")
-    let some a := a | throw (IO.userError "no answer")
-    let some (t, _) := readAns a.toList | throw (IO.userError "cannot read the answer")
-    IO.print (← ok (joinTokens t))
-    pure 0
-  | ["via-vsrel", rdir, input, fmt, out] =>
-    let lib ← ["microc", "print_c", "print_vsrel", "graph"].foldlM
+
+/-- The conversions done by the vsrel relations (relations/tools/microc in hidama-logic-language): this tool only
+    lays out the input (a .vsrel's graph as facts, or a .c's MicroC terms) and joins the printed tokens. With
+    `optimizing`, vsrel's own `optimize` relation does the optimizing pass, and vsrel source is printed in #'opt mode. -/
+def viaVsrel (optimizing : Bool) (rdir input fmt out : String) : IO UInt32 := do
+    let lib ← ["microc", "print_c", "print_vsrel", "graph", "optimize"].foldlM
       (fun acc f => do pure (acc ++ (← IO.FS.readFile s!"{rdir}/{f}.vsrel") ++ "\n")) ""
-    -- the inputs as vsrel: a .vsrel as its graph's facts and g_read; a .c as its functions' MicroC terms
+    let stub := "relation node(n, op, cfg, vals, out, tr, fa, body, done):\n  n == -2\n  n == -3\n\nrelation program(h, v, s):\n  s == -2\n  s == -3\n"
     let ins : List (String × String × String) ← if input.endsWith ".vsrel" then do
         let src ← IO.FS.readFile input
         let facts ← ok (factsOf (← ok (headerOf src)) (← toJson input))
         let name := ((input.splitOn "/").getLast!.splitOn ".").head!
-        pure [(name, facts, "fresh (b, m):\n    g_read(b)\n    func(m, b)")]
+        pure [(name, facts, "g_read(b0)\n    func_mode(m0, b0, #'read)")]
       else do
         let fs ← loadFuncs input
         fs.mapM fun f => do
           let (m, _) ← ok (fterm f)
-          -- no graph: graph.vsrel's facts are relations with no answers
-          let stub := "relation node(n, op, cfg, vals, out, tr, fa, body, done):\n  n == -2\n  n == -3\n\nrelation program(h, v, s):\n  s == -2\n  s == -3\n"
-          pure (f.name, stub, s!"fresh (b, m):\n    m == {m.src}\n    func(m, b)")
+          pure (f.name, stub, s!"m0 == {m.src}")
+    let step := if optimizing then "optimize(m0, m)" else "m == m0"
+    let mode := if optimizing then "#'opt" else "#'faithful"
     let goal := match fmt with
-      | "vsrel" => "v_source(b, q)"
+      | "vsrel" => s!"func_mode(m, b, {mode})\n    v_source(b, q)"
       | _ => "c_func(m, q)"
     let mut texts := []
     for (name, facts, pre) in ins do
-      let ans ← runVsrel (lib ++ facts) s!"run (q):\n  {pre}\n    {goal}\n" s!"/tmp/vsrel_microc_via_{name}.vsrel"
+      let ans ← runVsrel (lib ++ facts) s!"run (q):\n  fresh (b0, m0, m, b):\n    {pre}\n    {step}\n    {goal}\n" s!"/tmp/vsrel_microc_via_{name}.vsrel"
       let [a] := ans | throw (IO.userError s!"{name}: {ans.length} answers")
       let some (t, _) := readAns a.toList | throw (IO.userError "cannot read the answer")
       texts := texts ++ [(name, ← ok (joinTokens t))]
     match fmt with
     | "microc" => IO.FS.writeFile out ("\n\n".intercalate (texts.map (·.2)) ++ "\n"); IO.println s!"wrote {out}"
     | "c" =>
-      -- emitFile's layout around the functions vsrel printed; the declarations are their signatures
       let base := (out.splitOn "/").getLast!
       let stamp := "/* Generated by trust-lean V-Sekai-fire/trust-lean vsrel-microc. Do not edit. */\n"
       let guard := base.map Char.toUpper ++ "_H"
@@ -194,6 +187,44 @@ def main (args : List String) : IO UInt32 := do
         for (n, t) in texts do IO.FS.writeFile s!"{out}/{n}.vsrel" t; IO.println s!"wrote {out}/{n}.vsrel"
     | _ => throw (IO.userError "the format is microc, c or vsrel")
     pure 0
+
+def main (args : List String) : IO UInt32 := do
+  match args with
+  | ["convert", "--optimize", input, fmt, out] => convert true input fmt out
+  | ["convert", input, fmt, out] => convert false input fmt out
+  | ["optcheck", input] =>
+    -- the optimizing pass against the model of the subset's meaning: every expression of every function, before
+    -- and after, on seeded variable values (and a planted wrong fold, which must be caught)
+    let mut bad : Nat := 0
+    let mut n : Nat := 0
+    let mut seed : UInt64 := 20261213
+    for f in ← loadFuncs input do
+      let rec exprs : MicroCStmt → List MicroCExpr
+        | .assign _ e => [e] | .load _ _ i => [i] | .store _ i e => [i, e]
+        | .ite c t e => c :: exprs t ++ exprs e | .while_ c b => c :: exprs b | .seq a b => exprs a ++ exprs b
+        | .return_ (some e) => [e] | _ => []
+      for e in exprs f.body do
+        for _ in [0:64] do
+          seed := seed * 6364136223846793005 + 1442695040888963407
+          let s0 := seed
+          let env := fun (x : String) => ((s0 ^^^ (hash x * 0x9E3779B97F4A7C15)) >>> 17).toUInt32
+          n := n + 1
+          if eval env (optE e) != eval env e then bad := bad + 1
+    IO.println s!"{n} evaluations: the optimized expression differs from the original on {bad}"
+    pure (if bad == 0 then 0 else 1)
+  | ["terms", input] =>
+    for f in ← loadFuncs input do
+      let (m, v) ← ok (fterm f)
+      IO.println s!"{f.name}\n{m.src}\n{v.src}"
+    pure 0
+  | ["join", ansFile] =>
+    let a := (← IO.FS.readFile ansFile).splitOn "\n" |>.find? (·.startsWith "(")
+    let some a := a | throw (IO.userError "no answer")
+    let some (t, _) := readAns a.toList | throw (IO.userError "cannot read the answer")
+    IO.print (← ok (joinTokens t))
+    pure 0
+  | ["via-vsrel", "--optimize", rdir, input, fmt, out] => viaVsrel true rdir input fmt out
+  | ["via-vsrel", rdir, input, fmt, out] => viaVsrel false rdir input fmt out
   | ["to-vsrel", inC, dir] =>
     IO.FS.createDirAll dir
     for fs in functionsOf (← IO.FS.readFile inC) do

@@ -29,15 +29,28 @@ def opName : MicroCBinOp → Except String String
   | .land => pure "and" | .band => pure "and"
   | .lor => pure "or" | .bor => pure "or"
   | .bxor => pure "xor" | .bshl => pure "lsl"
-  | .bshr => throw "`>>` has no vsrel operation (KHR math/asr is arithmetic)"
+  | .bshr => throw "`>>` is printed by `expr` (KHR has no logical shift right)"
 
-def expr : MicroCExpr → Except String String
+/-- `opt`: the optimizing mode's printing choice (Vsrel/Optimize.lean is its pass over the function). -/
+def expr (opt : Bool) : MicroCExpr → Except String String
   | .litU32 n => pure (toString n.toNat)
   | .litBool b => pure (if b then "true" else "false")
   | .varRef x => pure x
-  | .binOp op a b => do pure s!"math/{← opName op}({← expr a}, {← expr b})"
-  | .unaryOp .lnot a => do pure s!"math/not({← expr a})"
-  | .unaryOp .neg a => do pure s!"math/neg({← expr a})"
+  -- `x >> s`: KHR has no logical shift right; asr, then the top s bits cleared. The optimizing mode writes the mask
+  -- as one literal when s is one (1 to 31); the faithful mode always writes the whole expression.
+  | .binOp .bshr a (.litU32 s) =>
+    if opt && 1 ≤ s.toNat && s.toNat ≤ 31 then do
+      pure s!"math/and(math/asr({← expr opt a}, {s.toNat}), {2 ^ (32 - s.toNat) - 1})"
+    else do
+      let x ← expr opt a
+      pure s!"math/and(math/asr({x}, {s.toNat}), math/xor(math/lsl(math/asr(2147483648, {s.toNat}), 1), 4294967295))"
+  | .binOp .bshr a b => do
+    let x ← expr opt a
+    let y ← expr opt b
+    pure s!"math/and(math/asr({x}, {y}), math/xor(math/lsl(math/asr(2147483648, {y}), 1), 4294967295))"
+  | .binOp op a b => do pure s!"math/{← opName op}({← expr opt a}, {← expr opt b})"
+  | .unaryOp .lnot a => do pure s!"math/not({← expr opt a})"
+  | .unaryOp .neg a => do pure s!"math/neg({← expr opt a})"
   | e => throw s!"no vsrel form for the expression {repr e}"
 
 /-- The statements of a `seq` chain, `skip`s dropped. -/
@@ -47,14 +60,14 @@ def flat : MicroCStmt → List MicroCStmt
   | s => [s]
 
 /-- A variable naming the index: the index itself, or a fresh `__ixN` assigned just before. -/
-def indexVar (ind : String) (i : MicroCExpr) : PM (List String × String) := do
+def indexVar (opt : Bool) (ind : String) (i : MicroCExpr) : PM (List String × String) := do
   match i with
   | .varRef x => pure ([], x)
   | e =>
     let n ← get
     set (n + 1)
     let x := s!"__ix{n}"
-    pure ([s!"{ind}{x} := {← (expr e : Except String String)}"], x)
+    pure ([s!"{ind}{x} := {← (expr opt e : Except String String)}"], x)
 
 def bufName : MicroCExpr → Except String String
   | .varRef b => pure b
@@ -67,32 +80,32 @@ def arm (ind : String) (ls : List String) : List String :=
   | l :: rest => (ind ++ "| " ++ (l.drop (ind.length + 2)).toString) :: rest
 
 mutual
-partial def stmt (ind : String) (last : Bool) : MicroCStmt → PM (List String)
-  | .assign x e => do pure [s!"{ind}{x} := {← (expr e : Except String String)}"]
+partial def stmt (opt : Bool) (ind : String) (last : Bool) : MicroCStmt → PM (List String)
+  | .assign x e => do pure [s!"{ind}{x} := {← (expr opt e : Except String String)}"]
   | .load x b i => do
-    let (pre, iv) ← indexVar ind i
+    let (pre, iv) ← indexVar opt ind i
     pure (pre ++ [s!"{ind}{x} := pointer int \"/{← (bufName b : Except String String)}/\{{iv}}\""])
   | .store b i e => do
-    let (pre, iv) ← indexVar ind i
-    pure (pre ++ [s!"{ind}pointer int \"/{← (bufName b : Except String String)}/\{{iv}}\" := {← (expr e : Except String String)}"])
+    let (pre, iv) ← indexVar opt ind i
+    pure (pre ++ [s!"{ind}pointer int \"/{← (bufName b : Except String String)}/\{{iv}}\" := {← (expr opt e : Except String String)}"])
   | .ite c t e => do
-    let ts ← block (ind ++ "  ") (flat t)
-    let es ← block (ind ++ "  ") (flat e)
+    let ts ← block opt (ind ++ "  ") (flat t)
+    let es ← block opt (ind ++ "  ") (flat e)
     if ts.isEmpty then throw "an if whose then-branch is empty has no vsrel form here"
-    pure ([s!"{ind}branch {← (expr c : Except String String)}"] ++ arm ind ts ++ arm ind es)
+    pure ([s!"{ind}branch {← (expr opt c : Except String String)}"] ++ arm ind ts ++ arm ind es)
   | .while_ c body => do
-    let bs ← block (ind ++ "  ") (flat body)
+    let bs ← block opt (ind ++ "  ") (flat body)
     if bs.isEmpty then throw "a while with an empty body has no vsrel form here"
-    pure ([s!"{ind}while {← (expr c : Except String String)}:"] ++ bs)
+    pure ([s!"{ind}while {← (expr opt c : Except String String)}:"] ++ bs)
   | .return_ (some e) => do
     if !last then throw "a return before the end has no vsrel form here"
-    pure [s!"{ind}pointer int \"/return\" := {← (expr e : Except String String)}"]
+    pure [s!"{ind}pointer int \"/return\" := {← (expr opt e : Except String String)}"]
   | s => throw s!"no vsrel form for the statement {repr s}"
-partial def block (ind : String) (ss : List MicroCStmt) : PM (List String) := do
+partial def block (opt : Bool) (ind : String) (ss : List MicroCStmt) : PM (List String) := do
   let mut out := []
   let n := ss.length
   for (s, k) in ss.zip (List.range n) do
-    out := out ++ (← stmt ind (ind == "  " && k + 1 == n) s)
+    out := out ++ (← stmt opt ind (ind == "  " && k + 1 == n) s)
   pure out
 end
 
@@ -103,11 +116,11 @@ def varLine (x : String) (t : CType) : Except String String :=
   | _ => throw s!"{x}: only uint32_t and bool variables have a vsrel form here"
 
 /-- The vsrel source of a MicroC function. -/
-def toVsrel (f : MicroCFunc) : Except String String := do
+def toVsrel (f : MicroCFunc) (opt : Bool := false) : Except String String := do
   let mut vars := []
   for (x, t) in f.params ++ f.locals do
     if t != .ptrU32 then vars := vars ++ [← varLine x t]
-  let (body, n) ← (block "  " (flat f.body)).run 1
+  let (body, n) ← (block opt "  " (flat f.body)).run 1
   let temps := (List.range (n - 1)).map fun k => s!"  var __ix{k + 1} = 0"
   pure (String.intercalate "\n" ([s!"// microc: {microCFuncSig f}", "on start:"] ++ vars ++ temps ++ body) ++ "\n")
 
