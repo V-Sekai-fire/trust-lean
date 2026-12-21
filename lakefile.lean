@@ -14,6 +14,9 @@ lean_lib «TrustLean» where
 lean_lib «EGraph» where
   roots := #[`EGraph]
 
+lean_lib «AmoLean» where
+  roots := #[`AmoLean]
+
 lean_lib «Tests» where
   roots := #[`Tests]
   globs := #[.submodules `Tests]
