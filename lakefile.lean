@@ -11,6 +11,9 @@ require mathlib from git
 lean_lib «TrustLean» where
   roots := #[`TrustLean]
 
+lean_lib «EGraph» where
+  roots := #[`EGraph]
+
 lean_lib «Tests» where
   roots := #[`Tests]
   globs := #[.submodules `Tests]
